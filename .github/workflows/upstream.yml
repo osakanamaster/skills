@@ -1,0 +1,106 @@
+# 毎日本家を確認し、PR の統合結果を別ジョブで検証してから反映する。
+name: Upstream sync
+on:
+  schedule:
+    - cron: '23 17 * * *'
+  workflow_dispatch:
+permissions: {}
+concurrency: upstream-sync
+env:
+  REPO: ${{ github.repository }}
+  SOURCE: anthropics/skills
+jobs:
+  prepare:
+    if: github.repository == 'osakanamaster/skills' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      pr: ${{ steps.sync.outputs.pr }}
+      head: ${{ steps.sync.outputs.head }}
+      base: ${{ steps.sync.outputs.base }}
+    steps:
+      - id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base=$(gh api repos/$REPO/commits/main --jq .sha)
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          branch=$(gh api repos/$SOURCE --jq .default_branch)
+          head=$(gh api "repos/$SOURCE/commits/$branch" --jq .sha)
+          count=$(gh api "repos/$REPO/compare/$base...$head?per_page=1" --jq .ahead_by)
+          if [ "$count" = 0 ]; then echo "同期済み"; exit 0; fi
+          ref=sync-upstream
+          if gh api repos/$REPO/git/ref/heads/$ref --silent 2>/dev/null; then
+            gh api -X PATCH repos/$REPO/git/refs/heads/$ref -f sha="$head" --silent
+          else
+            gh api repos/$REPO/git/refs -f ref=refs/heads/$ref -f sha="$head" --silent
+          fi
+          pr=$(gh api "repos/$REPO/pulls?head=osakanamaster:$ref&base=main" --jq '.[0].number // empty')
+          if [ -z "$pr" ]; then
+            pr=$(gh api repos/$REPO/pulls -f head=$ref -f base=main -f title="本家 $SOURCE の更新を同期" --jq .number)
+          fi
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+          gh api --paginate "repos/$REPO/pulls/$pr/files?per_page=100" --jq '.[] | .filename, .previous_filename' > paths
+          test "$(gh api repos/$REPO/pulls/$pr --jq .changed_files)" -le 3000
+          if grep -q '^\.github/workflows/' paths; then echo "要手動レビュー"; exit 1; fi
+  test:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.pr && format('refs/pull/{0}/merge', needs.prepare.outputs.pr) || needs.prepare.outputs.base }}
+          persist-credentials: false
+          fetch-depth: 2
+      - if: needs.prepare.outputs.pr
+        run: |
+          test "$(git rev-parse HEAD^1)" = "${{ needs.prepare.outputs.base }}"
+          test "$(git rev-parse HEAD^2)" = "${{ needs.prepare.outputs.head }}"
+      - name: スキルの必須項目とプラグイン定義を検証
+        run: |
+          set -eu
+          jq -e '.plugins | length > 0' .claude-plugin/marketplace.json
+          test -s skills/frontend-design/SKILL.md
+          for skill in skills/*/SKILL.md; do
+            test -s "$skill"
+            head -1 "$skill" | grep -x -- '---'
+            grep -Eq '^name: .+' "$skill"
+            grep -Eq '^description: .+' "$skill"
+          done
+  merge:
+    needs: [prepare, test]
+    if: needs.prepare.outputs.pr
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          test "$(gh api repos/$REPO/commits/main --jq .sha)" = "${{ needs.prepare.outputs.base }}"
+          gh api -X PUT repos/$REPO/pulls/${{ needs.prepare.outputs.pr }}/merge -f sha=${{ needs.prepare.outputs.head }} -f merge_method=merge --jq .merged | grep -x true
+  report:
+    needs: [prepare, test, merge]
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          title="本家の同期に要確認事項があります"
+          url="$GITHUB_SERVER_URL/$REPO/actions/runs/$GITHUB_RUN_ID"
+          msg="準備・競合確認 ${{ needs.prepare.result }} / テスト ${{ needs.test.result }} / マージ ${{ needs.merge.result }} — $url"
+          issue=$(gh issue list -R "$REPO" --author 'app/github-actions' --json number,title --jq '.[] | select(.title=="本家の同期に要確認事項があります") | .number' | head -1)
+          if [ -n "$issue" ]; then gh issue comment "$issue" -R "$REPO" -b "$msg"; else gh issue create -R "$REPO" -t "$title" -b "$msg"; fi
